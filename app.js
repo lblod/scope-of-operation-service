@@ -4,6 +4,7 @@ import {
   getLocationDetails,
   getLocationUrisForUuids,
   getMatchingLocationCandidates,
+  getMatchingProvinceCandidates,
   getReferentieregiosForScope,
   insertLocationResource,
   linkContainedLocations,
@@ -12,6 +13,7 @@ import {
 import {
   containSameElements,
   getSortedLabels,
+  ignoresInactiveLocations,
   isUndividableLocation,
   LOCATION_LEVELS,
   requiresAggregateLabel,
@@ -34,7 +36,10 @@ app.get("/label-for-scope/:locationUuid", async function (req, res) {
 
     let labelForScope;
     if (requiresAggregateLabel(location)) {
-      const containedlocations = await getContainedLocations(location.uri);
+      const containedlocations = await getContainedLocations(
+        location.uri,
+        ignoresInactiveLocations(location),
+      );
 
       labelForScope =
         containedlocations.length > 0
@@ -65,7 +70,10 @@ app.get("/locations-in-scope/:locationUuid", async function (req, res) {
     if (isUndividableLocation(location)) {
       locations.push(location.uuid);
     } else {
-      const containedLocations = await getContainedLocations(location.uri);
+      const containedLocations = await getContainedLocations(
+        location.uri,
+        ignoresInactiveLocations(location),
+      );
       const containedLocationUuids = containedLocations?.flatMap(
         (location) => location.uuid,
       );
@@ -166,16 +174,41 @@ async function transformUuidsToLocationDetails(...uuids) {
 }
 
 /**
- * Retrieve the UUID of the location that exactly matches the provided contained
- * locations.  If necessary, a new location resource will be created.
- * @param {...LocationDetails} containedLocations - The UUIDs of the locations
- *     that should be contained.
- * @returns {Promise<LocationDetails | null>} The details of the location that
- *     exactly matches the specified locations.
+ * Retrieve the location that exactly matches the provided contained locations,
+ * in this order of preference:
+ * 1. the provided location itself, if only one location is provided;
+ * 2. a province of which the active locations are exactly the provided ones;
+ * 3. a location of which all contained locations, active or not, are exactly
+ *    the provided ones.
+ * NOTE (01/12/2026): Step 2 gives the province when a user picks all of its
+ * current municipalities, which is what the frontend offers since it hides
+ * inactive locations, even if a composed scope with the same municipalities
+ * already exists. Step 3 still matches a province on all of its
+ * municipalities, e.g. from a form that was loaded before, and a composed
+ * scope that contains an inactive municipality.
+ * @param {...LocationDetails} containedLocations - The locations that should
+ *     be contained.
+ * @returns {Promise<LocationDetails | undefined>} The details of the location
+ *     that exactly matches the specified locations, undefined if there is none.
  */
 async function getContainingLocation(...containedLocations) {
   if (containedLocations.length === 1) {
     return containedLocations[0];
+  }
+
+  const containedLocationUris = containedLocations.flatMap((loc) => loc.uri);
+
+  const provinceCandidates = await getMatchingProvinceCandidates(
+    containedLocations.length,
+  );
+
+  for (const candidate of provinceCandidates) {
+    const activeContainedLocations =
+      (await listContainedLocations(candidate, true)) ?? [];
+
+    if (containSameElements(containedLocationUris, activeContainedLocations)) {
+      return (await getLocationDetails(candidate))[0];
+    }
   }
 
   const locationCandidates = await getMatchingLocationCandidates(
@@ -183,8 +216,6 @@ async function getContainingLocation(...containedLocations) {
   );
 
   if (locationCandidates) {
-    const containedLocationUris = containedLocations.flatMap((loc) => loc.uri);
-
     for (const candidate of locationCandidates) {
       const actuallyContainedLocations =
         await listContainedLocations(candidate);
